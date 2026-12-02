@@ -6,15 +6,16 @@ import time
 import network
 import ntptime
 import requests
-from machine import ADC, DEEPSLEEP_RESET, I2C, Pin, RTC, deepsleep, reset_cause, PWM
+from machine import ADC, DEEPSLEEP_RESET, I2C, Pin, RTC, deepsleep, reset, reset_cause
 from time import sleep_ms, ticks_diff, ticks_ms
 
 # ========== CONFIG ==========
 
-ACTIVE_TIME_LIMIT = 15000
+ACTIVE_TIME_LIMIT = 12000
 INTERVAL = 300
 FALLBACK_SLEEP = 300000
 MIN_SLEEP_SEC = 5
+AUTO_RESET_EVERY_WAKES = 144  # 144 * 300s = 12h (0 = disabled)
 
 MAINTENANCE_PIN = 6
 BOOT_WINDOW_MS = 5000
@@ -23,8 +24,6 @@ DEBUG_NO_SLEEP = False
 BATTERY_PIN = 3
 SDA_PIN = 4
 SCL_PIN = 5
-LED_PIN = 8
-LED_ACTIVE_LOW = True
 
 AHT10 = 0x38
 BH1750 = 0x23
@@ -36,10 +35,12 @@ SENSOR_RETRIES = 2
 SENSOR_RETRY_DELAY_MS = 100
 AHT_TIMEOUT_MS = 500
 
-ntptime.timeout = 1
+NTP_RETRIES = 2
+NTP_RETRY_DELAY_MS = 300
+ntptime.timeout = 3
 
 
-# ========== ENV & LED ==========
+# ========== ENV ==========
 
 def load_env(path=".env"):
     env = {}
@@ -65,21 +66,6 @@ LOKI_URL = _env.get("LOKI_URL", "")
 LOKI_USERNAME = _env.get("LOKI_USERNAME", "")
 LOKI_TOKEN = _env.get("LOKI_TOKEN", "")
 
-LED_DUTY = 980
-
-led_pwm = PWM(Pin(LED_PIN), freq=1000)
-
-def set_led(on):
-    if not on:
-        led_pwm.duty(1023 if LED_ACTIVE_LOW else 0)
-    elif LED_ACTIVE_LOW:
-        led_pwm.duty(LED_DUTY)
-    else:
-        led_pwm.duty(1023 - LED_DUTY)
-
-
-set_led(True)
-
 
 # ========== MAINTENANCE & BOOT WINDOW ==========
 
@@ -102,6 +88,7 @@ rtc = RTC()
 start_time = ticks_ms()
 boot_reason = reset_cause()
 errors = {}
+time_synced = False
 
 
 def elapsed_ms():
@@ -241,16 +228,12 @@ def read_sensors():
 
 # ========== WIFI & TIME ==========
 
-def connect_wifi():
+def connect_wifi(max_wait_ms=7000):
     check_time()
     if not WIFI_SSID:
         raise RuntimeError("WIFI_SSID missing")
 
     wlan = network.WLAN(network.STA_IF)
-    wlan.active(True)
-
-    if not wlan.isconnected():
-        wlan.connect(WIFI_SSID, WIFI_PASSWORD)
 
     failed_statuses = (
         network.STAT_WRONG_PASSWORD,
@@ -258,15 +241,39 @@ def connect_wifi():
         network.STAT_CONNECT_FAIL,
     )
 
-    while not wlan.isconnected():
+    for attempt in range(2):
         check_time()
-        status = wlan.status()
-        if status in failed_statuses:
-            raise RuntimeError("WiFi status: {}".format(status))
-        sleep_ms(50)
+        if attempt == 1:
+            print("Resetting WLAN interface...")
+            try:
+                wlan.disconnect()
+            except Exception:
+                pass
+            try:
+                wlan.active(False)
+                sleep_ms(150)
+            except Exception:
+                pass
 
-    print("Wi-Fi OK, IP:", wlan.ifconfig()[0])
-    return wlan
+        wlan.active(True)
+        if not wlan.isconnected():
+            wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+
+        local_start = ticks_ms()
+        while not wlan.isconnected():
+            check_time()
+            if max_wait_ms is not None and ticks_diff(ticks_ms(), local_start) >= max_wait_ms:
+                break
+            status = wlan.status()
+            if status in failed_statuses:
+                break
+            sleep_ms(50)
+
+        if wlan.isconnected():
+            print("Wi-Fi OK, IP:", wlan.ifconfig()[0])
+            return wlan
+
+    raise RuntimeError("WiFi failed -> reset board")
 
 
 def clock_valid():
@@ -277,33 +284,52 @@ def clock_valid():
 
 
 def sync_time():
-    if clock_valid():
-        return True
-    check_time()
-    if time_left() < 1500:
-        raise RuntimeError("Not enough time for NTP")
-    ntptime.settime()
-    print("NTP OK")
-    return clock_valid()
+    last_err = None
+    for attempt in range(NTP_RETRIES):
+        check_time()
+        if time_left() < 1200:
+            raise RuntimeError("Not enough time for NTP")
+        try:
+            t0 = ticks_ms()
+            ntptime.settime()
+            dt = ticks_diff(ticks_ms(), t0)
+            print("NTP OK ({} ms), attempt:".format(dt), attempt + 1)
+            return clock_valid()
+        except Exception as e:
+            last_err = e
+            print("NTP attempt:", attempt + 1, "FAILED:", repr(e))
+            if attempt < NTP_RETRIES - 1 and time_left() > (NTP_RETRY_DELAY_MS + 1200):
+                sleep_ms(NTP_RETRY_DELAY_MS)
+            else:
+                break
+
+    raise last_err if last_err is not None else RuntimeError("NTP failed")
 
 
-def get_timestamp_ns():
-    if not clock_valid():
-        raise RuntimeError("Clock not synchronized")
+def get_epoch_sec():
     ts = int(time.time())
     if time.gmtime(0)[0] == 2000:
         ts += 946684800
-    return str(ts) + "000000000"
+    return ts
+
+
+def get_timestamp_ns():
+    if clock_valid():
+        return str(get_epoch_sec()) + "000000000", True
+    return None, False
 
 
 # ========== GRAFANA ==========
 
-def send_to_grafana(payload_data):
-    check_time()
+def send_to_grafana(payload_data, allow_unsynced_clock=False):
     if not LOKI_URL or not LOKI_USERNAME or not LOKI_TOKEN:
         raise RuntimeError("Loki config incomplete")
 
-    ts_ns = get_timestamp_ns()
+    ts_ns, is_synced = get_timestamp_ns()
+    if not is_synced and not allow_unsynced_clock:
+        raise RuntimeError("Clock not synchronized")
+
+    payload_data["clock_ok"] = is_synced
 
     payload = {
         "streams": [
@@ -326,22 +352,32 @@ def send_to_grafana(payload_data):
         "Authorization": "Basic " + encoded,
     }
 
+    payload_str = json.dumps(payload)
+    print("Loki ts_ns:", ts_ns, "synced:", is_synced)
+    print("Loki payload:", payload_str)
+
     remaining = time_left()
     if remaining < 300:
         raise RuntimeError("Not enough time for HTTP")
 
+    timeout_sec = min(remaining / 1000, 6.0)
     response = None
     try:
         response = requests.post(
             LOKI_URL,
-            data=json.dumps(payload),
+            data=payload_str,
             headers=headers,
-            timeout=remaining / 1000,
+            timeout=timeout_sec,
         )
         status = response.status_code
         print("Grafana HTTP:", status)
         if status != 204:
-            raise RuntimeError("Grafana HTTP {}".format(status))
+            try:
+                body = response.text
+            except Exception:
+                body = ""
+            print("Loki resp body:", body)
+            raise RuntimeError("HTTP {}: {}".format(status, body[:180]))
         return True
     finally:
         if response is not None:
@@ -353,18 +389,17 @@ def send_to_grafana(payload_data):
 
 # ========== SLEEP ==========
 
-def calc_sleep_ms():
-    if clock_valid():
-        now = int(time.time())
+def get_sleep_ms():
+    if time_synced and clock_valid() and isinstance(INTERVAL, int) and INTERVAL >= 1:
+        now = get_epoch_sec()
         sec_left = INTERVAL - (now % INTERVAL)
         if sec_left < MIN_SLEEP_SEC:
             sec_left += INTERVAL
-        return sec_left * 1000, now
-    return FALLBACK_SLEEP, None
+        return sec_left * 1000
+    return FALLBACK_SLEEP
 
 
 def go_to_sleep(sleep_ms_val):
-    set_led(False)
     if DEBUG_NO_SLEEP:
         print("DEBUG: Deep Sleep disabled")
         return
@@ -394,14 +429,6 @@ data = {
     "reset_cause": boot_reason,
 }
 
-if clock_valid():
-    now_int = int(time.time())
-    data["now_ts"] = now_int
-    prev_now = previous_stats.get("last_now")
-    prev_sleep_sec = previous_stats.get("last_sleep_sec")
-    if prev_now is not None and prev_sleep_sec is not None:
-        data["drift_sec"] = (now_int - prev_now) - prev_sleep_sec
-
 try:
     try:
         data["battery_voltage"] = read_battery()
@@ -427,34 +454,64 @@ try:
         data["wifi_ms"] = wifi_ms
     except Exception as e:
         record_error("wifi", e)
-
-    if "wifi" not in errors:
+        save_stats({
+            "wake_count": wake_count,
+            "active_ms": elapsed_ms(),
+            "http_ms": http_ms,
+            "success": False,
+            "errors": errors,
+        })
         try:
-            sync_time()
-        except Exception as e:
-            record_error("ntp", e)
+            network.WLAN(network.STA_IF).active(False)
+            sleep_ms(100)
+        except Exception:
+            pass
+        print("Resetting MCU...")
+        reset()
 
-    gc.collect()
-    data["status"] = "error" if errors else "ok"
-    if errors:
-        data["errors"] = errors
+    try:
+        sync_time()
+        time_synced = clock_valid()
+    except Exception as e:
+        time_synced = False
+        record_error("ntp", e)
+
+    if clock_valid():
+        data["now_ts"] = get_epoch_sec()
 
     for key in ("active_ms", "http_ms", "success", "errors"):
         if key in previous_stats and (key != "errors" or previous_stats[key]):
             data["previous_" + key] = previous_stats[key]
 
-    if "wifi" not in errors:
-        t0 = ticks_ms()
+    gc.collect()
+    data["mem_free"] = gc.mem_free()
+    data["status"] = "error" if errors else "ok"
+    if errors:
+        data["errors"] = errors
+
+    t0 = ticks_ms()
+    try:
+        success = send_to_grafana(data, allow_unsynced_clock=False)
+    except Exception as e:
+        record_error("http", e)
+        data["status"] = "error"
+        data["errors"] = errors
+    finally:
+        http_ms = ticks_diff(ticks_ms(), t0)
+
+    if not success and clock_valid() and time_left() > 1500:
         try:
-            success = send_to_grafana(data)
+            data["retry_error_send"] = True
+            data["mem_free"] = gc.mem_free()
+            data["errors"] = errors
+            success = send_to_grafana(data, allow_unsynced_clock=False)
         except Exception as e:
-            record_error("http", e)
-        finally:
-            http_ms = ticks_diff(ticks_ms(), t0)
+            record_error("fallback_send", e)
 
 except Exception as e:
     record_error("main", e)
-    set_led(False)
+    data["status"] = "error"
+    data["errors"] = errors
 
 finally:
     try:
@@ -462,13 +519,13 @@ finally:
     except Exception:
         pass
 
-    sleep_ms_val, sleep_now = calc_sleep_ms()
+    sleep_ms_val = get_sleep_ms()
     total_ms = elapsed_ms()
 
     print("-------------------------")
     print("Wake:", wake_count, "Success:", success)
     print("Active:", total_ms, "ms | Wi-Fi:", wifi_ms, "ms | HTTP:", http_ms, "ms")
-    print("Drift:", data.get("drift_sec"), "Next sleep:", sleep_ms_val // 1000, "s")
+    print("Time synced:", time_synced, "| Next sleep:", sleep_ms_val // 1000, "s")
     print("Errors:", errors)
     print("-------------------------")
 
@@ -478,13 +535,15 @@ finally:
         "http_ms": http_ms,
         "success": success,
         "errors": errors,
-        "last_sleep_sec": sleep_ms_val // 1000,
-        "last_now": sleep_now,
     })
+
+    if AUTO_RESET_EVERY_WAKES > 0 and (wake_count % AUTO_RESET_EVERY_WAKES == 0):
+        print("Auto reset at wake:", wake_count)
+        sleep_ms(50)
+        reset()
 
     try:
         go_to_sleep(sleep_ms_val)
     except Exception as e:
-        set_led(False)
         print("Sleep call error:", repr(e))
         deepsleep(FALLBACK_SLEEP)
