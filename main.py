@@ -11,11 +11,10 @@ from time import sleep_ms, ticks_diff, ticks_ms
 
 # ========== CONFIG ==========
 
-ACTIVE_TIME_LIMIT = 12000
+ACTIVE_TIME_LIMIT = 10000
 INTERVAL = 300
 FALLBACK_SLEEP = 300000
 MIN_SLEEP_SEC = 5
-AUTO_RESET_EVERY_WAKES = 144  # 144 * 300s = 12h (0 = disabled)
 
 MAINTENANCE_PIN = 6
 BOOT_WINDOW_MS = 5000
@@ -536,11 +535,6 @@ finally:
         "success": success,
         "errors": errors,
     })
-
-    if AUTO_RESET_EVERY_WAKES > 0 and (wake_count % AUTO_RESET_EVERY_WAKES == 0):
-        print("Auto reset at wake:", wake_count)
-        sleep_ms(50)
-        reset()
 
     try:
         go_to_sleep(sleep_ms_val)
